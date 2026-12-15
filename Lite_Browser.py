@@ -16,8 +16,8 @@ os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] = (
     "--disable-sync "
     "--disable-breakpad "
     "--no-pings "
-    "--renderer-process-limit=3 "
-    "--js-flags=--max-old-space-size=256"
+    "--renderer-process-limit=4 "
+    "--js-flags=--max-old-space-size=384"
 )
 
 from PyQt6.QtCore import QUrl, Qt, QTimer, QStringListModel
@@ -107,7 +107,17 @@ class AdBlocker(QWebEngineUrlRequestInterceptor):
     def interceptRequest(self, info):
         if not self.settings_ref.get("adblock_enabled", True):
             return
-        host = info.requestUrl().host().lower()
+
+        url = info.requestUrl()
+        host = url.host().lower()
+        first_party = info.firstPartyUrl().host().lower()
+
+        # Let YouTube's internal player API handshakes pass so the video stream doesn't crash;
+        # the injected YouTube script handles stripping and skipping YouTube ads cleanly.
+        if "youtube.com" in first_party or "youtu.be" in first_party:
+            if host.endswith(("doubleclick.net", "googlesyndication.com", "googleadservices.com")):
+                return
+
         parts = host.split(".")
         for i in range(len(parts) - 1):
             if ".".join(parts[i:]) in BLOCKED_DOMAINS:
@@ -117,7 +127,7 @@ class AdBlocker(QWebEngineUrlRequestInterceptor):
 
 
 # ---------------------------------------------------------
-# 3. YOUTUBE & COSMETIC AD-BLOCK SCRIPT
+# 3. YOUTUBE & COSMETIC AD-BLOCK SCRIPT (Crash-Safe)
 # ---------------------------------------------------------
 YOUTUBE_ADBLOCK_JS = """
 (function() {
@@ -134,6 +144,7 @@ YOUTUBE_ADBLOCK_JS = """
     `;
     (document.head || document.documentElement).appendChild(style);
 
+    let wasAd = false;
     setInterval(() => {
         if (!window.location.hostname.includes('youtube.com')) return;
         const player = document.querySelector('#movie_player');
@@ -142,13 +153,21 @@ YOUTUBE_ADBLOCK_JS = """
             player.classList.contains('ad-showing') ||
             player.classList.contains('ad-interrupting')
         );
+
         if (isAd && video) {
+            wasAd = true;
             video.muted = true;
-            if (isFinite(video.duration) && video.duration > 0) {
-                video.currentTime = video.duration;
+            // Safe 8x fast-forward without forcing currentTime to end (avoids YouTube error screen)
+            if (video.playbackRate < 8.0) {
+                video.playbackRate = 8.0;
             }
-            video.playbackRate = 16.0;
+        } else if (wasAd && video) {
+            // Restore normal playback speed and audio as soon as the real video starts
+            wasAd = false;
+            video.playbackRate = 1.0;
+            video.muted = false;
         }
+
         const skipBtns = [
             '.ytp-ad-skip-button', '.ytp-ad-skip-button-modern',
             '.ytp-skip-ad-button', 'button.ytp-ad-overlay-close-button'
@@ -157,7 +176,7 @@ YOUTUBE_ADBLOCK_JS = """
             const btn = document.querySelector(s);
             if (btn) btn.click();
         }
-    }, 250);
+    }, 300);
 })();
 """
 
@@ -411,7 +430,6 @@ class LiteBrowser(QMainWindow):
 
         if self.private_mode:
             self.setWindowTitle("LiteBrowser — PRIVATE WINDOW (Zero Trace)")
-            # Unnamed QWebEngineProfile is 100% in-memory: zero disk cache, cookies, or history
             self.profile = QWebEngineProfile(self)
             self.profile.setHttpCacheType(QWebEngineProfile.HttpCacheType.MemoryHttpCache)
             self.profile.setPersistentCookiesPolicy(
@@ -422,8 +440,7 @@ class LiteBrowser(QMainWindow):
         else:
             self.setWindowTitle("LiteBrowser — Fast, Private & Low-RAM")
             self.profile = QWebEngineProfile("LiteBrowserProfile", self)
-            # Keep disk cache small (50 MB max) so storage and RAM stay low
-            self.profile.setHttpCacheMaximumSize(50 * 1024 * 1024)
+            self.profile.setHttpCacheMaximumSize(60 * 1024 * 1024)
             self.history = load_json(HISTORY_FILE, [])
             self.bookmarks = load_json(BOOKMARKS_FILE, [
                 {"title": "DuckDuckGo", "url": "https://duckduckgo.com"},
@@ -431,11 +448,19 @@ class LiteBrowser(QMainWindow):
                 {"title": "Wikipedia", "url": "https://www.wikipedia.org"}
             ])
 
-        # Optimize WebEngine settings for speed and low memory
+        # Standard desktop Chrome User-Agent so YouTube/streaming players don't reject the client
+        self.profile.setHttpUserAgent(
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/131.0.0.0 Safari/537.36"
+        )
+
+        # Optimize WebEngine settings for video playback and low memory
         settings = self.profile.settings()
         settings.setAttribute(QWebEngineSettings.WebAttribute.ScrollAnimatorEnabled, False)
         settings.setAttribute(QWebEngineSettings.WebAttribute.PluginsEnabled, False)
         settings.setAttribute(QWebEngineSettings.WebAttribute.DnsPrefetchEnabled, True)
+        settings.setAttribute(QWebEngineSettings.WebAttribute.PlaybackRequiresUserGesture, False)
 
         # Attach AdBlocker & YouTube Script
         self.adblocker = AdBlocker(self.user_settings, self)
@@ -651,7 +676,6 @@ class LiteBrowser(QMainWindow):
         if not browser:
             return
         self.tab_last_active[browser] = time.time()
-        # Wake up tab if it was put to sleep to save RAM
         if browser in self.slept_tabs:
             saved_url = self.slept_tabs.pop(browser)
             browser.setUrl(QUrl(saved_url))
@@ -672,7 +696,6 @@ class LiteBrowser(QMainWindow):
         return False
 
     def sleep_inactive_tabs(self):
-        """Immediately unloads all background tabs to free Chromium RAM."""
         current = self.current_browser()
         slept_count = 0
         for i in range(self.tabs.count()):
@@ -692,7 +715,7 @@ class LiteBrowser(QMainWindow):
             tab = self.tabs.widget(i)
             if tab != current and tab not in self.slept_tabs:
                 last_used = self.tab_last_active.get(tab, now)
-                if now - last_used > 300:  # 5 minutes idle
+                if now - last_used > 300:
                     self._sleep_single_tab(i)
 
     # --- NAVIGATION, HISTORY & AUTOCOMPLETE ---
@@ -841,7 +864,6 @@ class LiteBrowser(QMainWindow):
             download.cancel()
 
     def update_ram_usage(self):
-        """Reads Windows process working set (RAM) using built-in ctypes—zero extra libraries."""
         try:
             if sys.platform == "win32":
                 class PROCESS_MEMORY_COUNTERS(ctypes.Structure):
