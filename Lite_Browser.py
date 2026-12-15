@@ -3,17 +3,17 @@ from PyQt6.QtCore import QUrl, Qt
 from PyQt6.QtGui import QAction
 from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QToolBar, QLineEdit,
-    QTabWidget, QWidget, QVBoxLayout, QLabel
+    QTabWidget, QLabel
 )
 from PyQt6.QtWebEngineWidgets import QWebEngineView
 from PyQt6.QtWebEngineCore import (
-    QWebEngineUrlRequestInterceptor, QWebEngineProfile, QWebEnginePage
+    QWebEngineUrlRequestInterceptor, QWebEngineProfile,
+    QWebEnginePage, QWebEngineScript
 )
 
 # ---------------------------------------------------------
-# 1. BUILT-IN AD & TRACKER BLOCKER
+# 1. NETWORK-LEVEL AD & TRACKER BLOCKER
 # ---------------------------------------------------------
-# Add any ad domains or EasyList host rules you want here.
 BLOCKED_DOMAINS = {
     "doubleclick.net",
     "googlesyndication.com",
@@ -52,7 +52,6 @@ class AdBlocker(QWebEngineUrlRequestInterceptor):
         url = info.requestUrl()
         host = url.host().lower()
 
-        # Check if the domain or any parent domain is in our blocklist
         parts = host.split(".")
         for i in range(len(parts) - 1):
             domain = ".".join(parts[i:])
@@ -63,7 +62,70 @@ class AdBlocker(QWebEngineUrlRequestInterceptor):
 
 
 # ---------------------------------------------------------
-# 2. CUSTOM WEB PAGE (Handles target="_blank" links)
+# 2. YOUTUBE & COSMETIC AD-BLOCK SCRIPT
+# ---------------------------------------------------------
+YOUTUBE_ADBLOCK_JS = """
+(function() {
+    'use strict';
+
+    // Hide banner ads, homepage ad slots, and sponsored sidebars via CSS
+    const style = document.createElement('style');
+    style.textContent = `
+        ytd-ad-slot-renderer,
+        ytd-banner-promo-renderer,
+        ytd-video-masthead-ad-v3-renderer,
+        ytd-primetime-promo-renderer,
+        ytd-display-ad-renderer,
+        ytd-promoted-sparkles-web-renderer,
+        ytd-companion-slot-renderer,
+        #masthead-ad,
+        #player-ads,
+        .ytp-ad-overlay-container,
+        .ytp-ad-message-container {
+            display: none !important;
+        }
+    `;
+    (document.head || document.documentElement).appendChild(style);
+
+    // Auto-skip and fast-forward video ads inside the player
+    setInterval(() => {
+        if (!window.location.hostname.includes('youtube.com')) return;
+
+        const player = document.querySelector('#movie_player');
+        const video = document.querySelector('video');
+        const isAdPlaying = player && (
+            player.classList.contains('ad-showing') ||
+            player.classList.contains('ad-interrupting')
+        );
+
+        if (isAdPlaying && video) {
+            video.muted = true;
+            if (isFinite(video.duration) && video.duration > 0) {
+                video.currentTime = video.duration;
+            }
+            video.playbackRate = 16.0;
+        }
+
+        // Click any available Skip button immediately
+        const skipSelectors = [
+            '.ytp-ad-skip-button',
+            '.ytp-ad-skip-button-modern',
+            '.ytp-skip-ad-button',
+            'button.ytp-ad-overlay-close-button'
+        ];
+        for (const selector of skipSelectors) {
+            const btn = document.querySelector(selector);
+            if (btn) {
+                btn.click();
+            }
+        }
+    }, 250);
+})();
+"""
+
+
+# ---------------------------------------------------------
+# 3. CUSTOM WEB PAGE (Handles target="_blank" links)
 # ---------------------------------------------------------
 class CustomWebPage(QWebEnginePage):
     def __init__(self, profile, browser_window):
@@ -71,13 +133,12 @@ class CustomWebPage(QWebEnginePage):
         self.browser_window = browser_window
 
     def createWindow(self, _type):
-        # Open popups/new-tab links inside our own tab bar
         new_view = self.browser_window.add_new_tab(QUrl("about:blank"), "Loading...")
         return new_view.page()
 
 
 # ---------------------------------------------------------
-# 3. MAIN BROWSER WINDOW
+# 4. MAIN BROWSER WINDOW
 # ---------------------------------------------------------
 class LiteBrowser(QMainWindow):
     def __init__(self):
@@ -85,10 +146,11 @@ class LiteBrowser(QMainWindow):
         self.setWindowTitle("LiteBrowser — Zero Bloat + AdBlock")
         self.resize(1280, 800)
 
-        # Configure a clean, private profile with the AdBlocker attached
+        # Configure clean profile with network blocker + YouTube script
         self.profile = QWebEngineProfile("LiteBrowserProfile", self)
         self.adblocker = AdBlocker(self)
         self.profile.setUrlRequestInterceptor(self.adblocker)
+        self._install_cosmetic_scripts()
 
         # Tab Widget
         self.tabs = QTabWidget()
@@ -157,6 +219,15 @@ class LiteBrowser(QMainWindow):
         # Open initial tab
         self.add_new_tab(QUrl("https://duckduckgo.com"), "DuckDuckGo")
 
+    def _install_cosmetic_scripts(self):
+        script = QWebEngineScript()
+        script.setName("YouTubeAdBlocker")
+        script.setSourceCode(YOUTUBE_ADBLOCK_JS)
+        script.setInjectionPoint(QWebEngineScript.InjectionPoint.DocumentReady)
+        script.setWorldId(QWebEngineScript.ScriptWorldId.MainWorld)
+        script.setRunsOnSubFrames(True)
+        self.profile.scripts().insert(script)
+
     def add_new_tab(self, qurl=None, label="New Tab"):
         if qurl is None:
             qurl = QUrl("https://duckduckgo.com")
@@ -169,7 +240,6 @@ class LiteBrowser(QMainWindow):
         index = self.tabs.addTab(browser, label)
         self.tabs.setCurrentIndex(index)
 
-        # Update URL bar, tab title, and adblock counter on page changes
         browser.urlChanged.connect(lambda q, b=browser: self.update_urlbar(q, b))
         browser.titleChanged.connect(lambda title, b=browser: self.update_tab_title(title, b))
         browser.loadProgress.connect(self.update_shield_count)
@@ -197,7 +267,6 @@ class LiteBrowser(QMainWindow):
         if not text:
             return
 
-        # Determine if input is a URL or a search query
         if "." in text and " " not in text:
             if not text.startswith(("http://", "https://")):
                 text = "https://" + text
