@@ -3,6 +3,7 @@ import sys
 import json
 import time
 import ctypes
+from ctypes import wintypes
 from datetime import datetime
 from urllib.parse import quote
 
@@ -26,7 +27,7 @@ from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QToolBar, QLineEdit, QTabWidget,
     QLabel, QCompleter, QDialog, QVBoxLayout, QHBoxLayout,
     QListWidget, QPushButton, QMessageBox, QWidget, QFileDialog,
-    QCheckBox, QComboBox, QGroupBox, QFormLayout
+    QCheckBox, QComboBox, QGroupBox, QFormLayout, QProgressBar
 )
 from PyQt6.QtWebEngineWidgets import QWebEngineView
 from PyQt6.QtWebEngineCore import (
@@ -40,6 +41,8 @@ HISTORY_FILE = os.path.join(BASE_DIR, "history.json")
 BOOKMARKS_FILE = os.path.join(BASE_DIR, "bookmarks.json")
 SETTINGS_FILE = os.path.join(BASE_DIR, "settings.json")
 
+NEW_TAB_URL = "lite://newtab"
+
 SEARCH_ENGINES = {
     "DuckDuckGo": "https://duckduckgo.com/?q={}",
     "Brave Search": "https://search.brave.com/search?q={}",
@@ -47,9 +50,57 @@ SEARCH_ENGINES = {
     "Google": "https://www.google.com/search?q={}",
 }
 
+THEMES = {
+    "Midnight Zinc": {
+        "bg": "#121215",
+        "toolbar": "#1c1c21",
+        "input": "#121215",
+        "border": "#2e2e36",
+        "accent": "#3b82f6",
+        "tab_inactive": "#1c1c21",
+        "tab_active": "#27272f",
+        "text": "#f4f4f5",
+        "muted": "#a1a1aa",
+    },
+    "OLED Pitch Black": {
+        "bg": "#000000",
+        "toolbar": "#0a0a0c",
+        "input": "#000000",
+        "border": "#222226",
+        "accent": "#60a5fa",
+        "tab_inactive": "#0a0a0c",
+        "tab_active": "#16161a",
+        "text": "#ffffff",
+        "muted": "#8e8e98",
+    },
+    "Nordic Slate": {
+        "bg": "#1e222a",
+        "toolbar": "#272c36",
+        "input": "#1e222a",
+        "border": "#3b4252",
+        "accent": "#88c0d0",
+        "tab_inactive": "#272c36",
+        "tab_active": "#323846",
+        "text": "#eceff4",
+        "muted": "#9aa5b8",
+    },
+    "Emerald Dark": {
+        "bg": "#0f1715",
+        "toolbar": "#16221f",
+        "input": "#0f1715",
+        "border": "#263b35",
+        "accent": "#10b981",
+        "tab_inactive": "#16221f",
+        "tab_active": "#1f302b",
+        "text": "#ecfdf5",
+        "muted": "#8fb5a8",
+    },
+}
+
 DEFAULT_SETTINGS = {
-    "homepage": "https://duckduckgo.com",
+    "homepage": NEW_TAB_URL,
     "search_engine": "DuckDuckGo",
+    "theme": "Midnight Zinc",
     "adblock_enabled": True,
     "youtube_adblock_enabled": True,
     "show_bookmarks_bar": True,
@@ -82,7 +133,103 @@ def save_json(path, data):
 
 
 # ---------------------------------------------------------
-# 2. NETWORK-LEVEL AD & TRACKER BLOCKER
+# 2. 64-BIT WINDOWS RAM MONITOR (Main + Chromium Subprocesses)
+# ---------------------------------------------------------
+def get_total_browser_ram_mb():
+    """Calculates total RAM (MB) used by LiteBrowser + its QtWebEngineProcess children."""
+    if sys.platform != "win32":
+        return 0.0
+    try:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        psapi = ctypes.WinDLL("psapi", use_last_error=True)
+
+        TH32CS_SNAPPROCESS = 0x00000002
+        PROCESS_QUERY_INFORMATION = 0x0400
+        PROCESS_VM_READ = 0x0010
+
+        class PROCESSENTRY32W(ctypes.Structure):
+            _fields_ = [
+                ("dwSize", wintypes.DWORD),
+                ("cntUsage", wintypes.DWORD),
+                ("th32ProcessID", wintypes.DWORD),
+                ("th32DefaultHeapID", ctypes.POINTER(ctypes.c_ulong)),
+                ("th32ModuleID", wintypes.DWORD),
+                ("cntThreads", wintypes.DWORD),
+                ("th32ParentProcessID", wintypes.DWORD),
+                ("pcPriClassBase", wintypes.LONG),
+                ("dwFlags", wintypes.DWORD),
+                ("szExeFile", wintypes.WCHAR * 260),
+            ]
+
+        class PROCESS_MEMORY_COUNTERS(ctypes.Structure):
+            _fields_ = [
+                ("cb", wintypes.DWORD),
+                ("PageFaultCount", wintypes.DWORD),
+                ("PeakWorkingSetSize", ctypes.c_size_t),
+                ("WorkingSetSize", ctypes.c_size_t),
+                ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                ("PagefileUsage", ctypes.c_size_t),
+                ("PeakPagefileUsage", ctypes.c_size_t),
+            ]
+
+        kernel32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+        kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+        kernel32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+        kernel32.Process32FirstW.restype = wintypes.BOOL
+        kernel32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+        kernel32.Process32NextW.restype = wintypes.BOOL
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        psapi.GetProcessMemoryInfo.argtypes = [
+            wintypes.HANDLE, ctypes.POINTER(PROCESS_MEMORY_COUNTERS), wintypes.DWORD
+        ]
+        psapi.GetProcessMemoryInfo.restype = wintypes.BOOL
+
+        main_pid = os.getpid()
+        snap = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+        if snap == wintypes.HANDLE(-1).value:
+            return 0.0
+
+        pe = PROCESSENTRY32W()
+        pe.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+
+        children_map = {}
+        if kernel32.Process32FirstW(snap, ctypes.byref(pe)):
+            while True:
+                children_map.setdefault(pe.th32ParentProcessID, []).append(pe.th32ProcessID)
+                if not kernel32.Process32NextW(snap, ctypes.byref(pe)):
+                    break
+        kernel32.CloseHandle(snap)
+
+        # Collect main PID + all descendant processes (QtWebEngineProcess.exe)
+        pids = []
+        stack = [main_pid]
+        while stack:
+            curr = stack.pop()
+            pids.append(curr)
+            stack.extend(children_map.get(curr, []))
+
+        total_bytes = 0
+        for pid in pids:
+            h_proc = kernel32.OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, False, pid)
+            if h_proc:
+                pmc = PROCESS_MEMORY_COUNTERS()
+                pmc.cb = ctypes.sizeof(pmc)
+                if psapi.GetProcessMemoryInfo(h_proc, ctypes.byref(pmc), pmc.cb):
+                    total_bytes += pmc.WorkingSetSize
+                kernel32.CloseHandle(h_proc)
+
+        return total_bytes / (1024 * 1024)
+    except Exception:
+        return 0.0
+
+
+# ---------------------------------------------------------
+# 3. NETWORK-LEVEL AD & TRACKER BLOCKER
 # ---------------------------------------------------------
 BLOCKED_DOMAINS = {
     "doubleclick.net", "googlesyndication.com", "googleadservices.com",
@@ -112,11 +259,9 @@ class AdBlocker(QWebEngineUrlRequestInterceptor):
         host = url.host().lower()
         first_party = info.firstPartyUrl().host().lower()
 
-        # Let YouTube's internal player API handshakes pass so the video stream doesn't crash;
-        # the injected YouTube script handles stripping and skipping YouTube ads cleanly.
-        if "youtube.com" in first_party or "youtu.be" in first_party:
-            if host.endswith(("doubleclick.net", "googlesyndication.com", "googleadservices.com")):
-                return
+        # Never break YouTube's internal player network calls; the injected script handles YouTube safely
+        if "youtube.com" in first_party or "youtu.be" in first_party or "googlevideo.com" in host:
+            return
 
         parts = host.split(".")
         for i in range(len(parts) - 1):
@@ -127,26 +272,36 @@ class AdBlocker(QWebEngineUrlRequestInterceptor):
 
 
 # ---------------------------------------------------------
-# 3. YOUTUBE & COSMETIC AD-BLOCK SCRIPT (Crash-Safe)
+# 4. CRASH-FREE YOUTUBE AD BLOCKER & DARK MODE SCRIPTS
 # ---------------------------------------------------------
 YOUTUBE_ADBLOCK_JS = """
 (function() {
     'use strict';
+    if (!window.location.hostname.includes('youtube.com')) return;
+
+    // 1. Hide all banner, feed, masthead, and overlay ads purely via CSS (zero player crashes)
     const style = document.createElement('style');
     style.textContent = `
         ytd-ad-slot-renderer, ytd-banner-promo-renderer,
         ytd-video-masthead-ad-v3-renderer, ytd-primetime-promo-renderer,
         ytd-display-ad-renderer, ytd-promoted-sparkles-web-renderer,
-        ytd-companion-slot-renderer, #masthead-ad, #player-ads,
-        .ytp-ad-overlay-container, .ytp-ad-message-container {
+        ytd-companion-slot-renderer, ytd-in-feed-ad-layout-renderer,
+        #masthead-ad, #player-ads,
+        .ytp-ad-overlay-container, .ytp-ad-message-container,
+        .ytp-ad-text-overlay {
             display: none !important;
+        }
+        /* Dim video visually only while an ad is actively showing */
+        #movie_player.ad-showing video,
+        #movie_player.ad-interrupting video {
+            opacity: 0.05 !important;
         }
     `;
     (document.head || document.documentElement).appendChild(style);
 
-    let wasAd = false;
+    // 2. Mute audio and auto-click Skip without altering playbackRate or currentTime
+    let mutedByAd = false;
     setInterval(() => {
-        if (!window.location.hostname.includes('youtube.com')) return;
         const player = document.querySelector('#movie_player');
         const video = document.querySelector('video');
         const isAd = player && (
@@ -155,28 +310,28 @@ YOUTUBE_ADBLOCK_JS = """
         );
 
         if (isAd && video) {
-            wasAd = true;
-            video.muted = true;
-            // Safe 8x fast-forward without forcing currentTime to end (avoids YouTube error screen)
-            if (video.playbackRate < 8.0) {
-                video.playbackRate = 8.0;
+            if (!video.muted) {
+                video.muted = true;
+                mutedByAd = true;
             }
-        } else if (wasAd && video) {
-            // Restore normal playback speed and audio as soon as the real video starts
-            wasAd = false;
-            video.playbackRate = 1.0;
+        } else if (mutedByAd && video) {
             video.muted = false;
+            mutedByAd = false;
         }
 
         const skipBtns = [
-            '.ytp-ad-skip-button', '.ytp-ad-skip-button-modern',
-            '.ytp-skip-ad-button', 'button.ytp-ad-overlay-close-button'
+            '.ytp-ad-skip-button',
+            '.ytp-ad-skip-button-modern',
+            '.ytp-skip-ad-button',
+            'button.ytp-ad-overlay-close-button'
         ];
         for (const s of skipBtns) {
             const btn = document.querySelector(s);
-            if (btn) btn.click();
+            if (btn && btn.offsetParent !== null) {
+                btn.click();
+            }
         }
-    }, 300);
+    }, 350);
 })();
 """
 
@@ -198,7 +353,123 @@ FORCE_DARK_JS = """
 
 
 # ---------------------------------------------------------
-# 4. CUSTOM WEB PAGE (Popups + Safe Links)
+# 5. OFFLINE SPEED-DIAL NEW TAB HTML GENERATOR (0 MB RAM)
+# ---------------------------------------------------------
+def build_newtab_html(theme, search_engine, blocked_count, private_mode=False):
+    action_url = SEARCH_ENGINES.get(search_engine, SEARCH_ENGINES["DuckDuckGo"]).split("?")[0]
+    badge_text = "PRIVATE ZERO-TRACE SESSION" if private_mode else f"🛡️ {blocked_count} Ads & Trackers Blocked"
+    accent = "#a855f7" if private_mode else theme["accent"]
+
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>New Tab</title>
+<style>
+  * {{ box-sizing: border-box; margin: 0; padding: 0; font-family: 'Segoe UI', system-ui, sans-serif; }}
+  body {{
+    background: {theme['bg']};
+    color: {theme['text']};
+    min-height: 100vh;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    padding: 24px;
+  }}
+  .clock {{ font-size: 56px; font-weight: 300; letter-spacing: -1px; margin-bottom: 6px; }}
+  .badge {{
+    display: inline-block;
+    background: {theme['toolbar']};
+    border: 1px solid {theme['border']};
+    color: {accent};
+    padding: 6px 14px;
+    border-radius: 999px;
+    font-size: 13px;
+    font-weight: 600;
+    margin-bottom: 32px;
+  }}
+  .search-box {{
+    width: 100%;
+    max-width: 580px;
+    display: flex;
+    background: {theme['toolbar']};
+    border: 1px solid {theme['border']};
+    border-radius: 999px;
+    padding: 6px 8px 6px 20px;
+    margin-bottom: 36px;
+    box-shadow: 0 8px 24px rgba(0,0,0,0.25);
+  }}
+  .search-box:focus-within {{ border-color: {accent}; }}
+  .search-box input {{
+    flex: 1;
+    background: transparent;
+    border: none;
+    outline: none;
+    color: {theme['text']};
+    font-size: 16px;
+  }}
+  .search-box button {{
+    background: {accent};
+    color: #fff;
+    border: none;
+    border-radius: 999px;
+    padding: 10px 22px;
+    font-size: 14px;
+    font-weight: 600;
+    cursor: pointer;
+  }}
+  .grid {{
+    display: grid;
+    grid-template-columns: repeat(5, minmax(95px, 115px));
+    gap: 14px;
+  }}
+  .card {{
+    background: {theme['toolbar']};
+    border: 1px solid {theme['border']};
+    border-radius: 14px;
+    padding: 16px 10px;
+    text-align: center;
+    text-decoration: none;
+    color: {theme['text']};
+    transition: transform 0.15s, border-color 0.15s;
+  }}
+  .card:hover {{ transform: translateY(-3px); border-color: {accent}; }}
+  .icon {{ font-size: 24px; margin-bottom: 8px; }}
+  .label {{ font-size: 13px; color: {theme['muted']}; }}
+</style>
+</head>
+<body>
+  <div class="clock" id="clock">--:--</div>
+  <div class="badge">{badge_text}</div>
+
+  <form class="search-box" action="{action_url}" method="GET">
+    <input type="text" name="q" placeholder="Search with {search_engine}..." autofocus autocomplete="off">
+    <button type="submit">Search</button>
+  </form>
+
+  <div class="grid">
+    <a class="card" href="https://www.youtube.com"><div class="icon">▶️</div><div class="label">YouTube</div></a>
+    <a class="card" href="https://duckduckgo.com"><div class="icon">🦆</div><div class="label">DuckDuckGo</div></a>
+    <a class="card" href="https://www.wikipedia.org"><div class="icon">📚</div><div class="label">Wikipedia</div></a>
+    <a class="card" href="https://github.com"><div class="icon">💻</div><div class="label">GitHub</div></a>
+    <a class="card" href="https://mail.google.com"><div class="icon">✉️</div><div class="label">Gmail</div></a>
+  </div>
+
+<script>
+  function updateClock() {{
+    const now = new Date();
+    document.getElementById('clock').textContent = now.toLocaleTimeString([], {{hour: '2-digit', minute: '2-digit'}});
+  }}
+  updateClock();
+  setInterval(updateClock, 1000);
+</script>
+</body>
+</html>"""
+
+
+# ---------------------------------------------------------
+# 6. CUSTOM WEB PAGE (Popups + Safe Links)
 # ---------------------------------------------------------
 class CustomWebPage(QWebEnginePage):
     def __init__(self, profile, browser_window):
@@ -211,13 +482,13 @@ class CustomWebPage(QWebEnginePage):
 
 
 # ---------------------------------------------------------
-# 5. HISTORY DIALOG WINDOW
+# 7. HISTORY DIALOG WINDOW
 # ---------------------------------------------------------
 class HistoryDialog(QDialog):
     def __init__(self, history_list, open_callback, clear_callback, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Browsing History")
-        self.resize(650, 450)
+        self.resize(660, 460)
         self.history_list = history_list
         self.open_callback = open_callback
         self.clear_callback = clear_callback
@@ -241,8 +512,8 @@ class HistoryDialog(QDialog):
 
         self.setStyleSheet("""
             QDialog { background-color: #18181b; color: #f4f4f5; }
-            QListWidget { background-color: #27272a; color: #f4f4f5; border: 1px solid #3f3f46; padding: 6px; }
-            QPushButton { background-color: #3f3f46; color: white; padding: 8px 14px; border-radius: 5px; }
+            QListWidget { background-color: #27272a; color: #f4f4f5; border: 1px solid #3f3f46; padding: 6px; border-radius: 6px; }
+            QPushButton { background-color: #3f3f46; color: white; padding: 8px 14px; border-radius: 6px; }
         """)
 
     def open_selected(self):
@@ -259,23 +530,31 @@ class HistoryDialog(QDialog):
 
 
 # ---------------------------------------------------------
-# 6. SETTINGS & PRIVACY MANAGER DIALOG
+# 8. SETTINGS, APPEARANCE & PRIVACY MANAGER DIALOG
 # ---------------------------------------------------------
 class SettingsDialog(QDialog):
     def __init__(self, browser_window):
         super().__init__(browser_window)
         self.browser = browser_window
-        self.setWindowTitle("LiteBrowser Settings & Data Manager")
-        self.resize(520, 480)
+        self.setWindowTitle("LiteBrowser Settings & Appearance")
+        self.resize(530, 520)
 
         layout = QVBoxLayout(self)
-        layout.setSpacing(14)
+        layout.setSpacing(12)
 
-        # --- Section 1: General & Search ---
-        gen_group = QGroupBox("General & Search")
+        # --- Section 1: Appearance & Search ---
+        gen_group = QGroupBox("Appearance, Homepage & Search")
         gen_form = QFormLayout(gen_group)
 
-        self.homepage_input = QLineEdit(self.browser.user_settings.get("homepage", "https://duckduckgo.com"))
+        self.theme_combo = QComboBox()
+        self.theme_combo.addItems(list(THEMES.keys()))
+        current_theme = self.browser.user_settings.get("theme", "Midnight Zinc")
+        if current_theme in THEMES:
+            self.theme_combo.setCurrentText(current_theme)
+        gen_form.addRow("Color Theme:", self.theme_combo)
+
+        self.homepage_input = QLineEdit(self.browser.user_settings.get("homepage", NEW_TAB_URL))
+        self.homepage_input.setPlaceholderText("lite://newtab or https://...")
         gen_form.addRow("Homepage URL:", self.homepage_input)
 
         self.search_combo = QComboBox()
@@ -295,7 +574,7 @@ class SettingsDialog(QDialog):
         self.adblock_chk.setChecked(self.browser.user_settings.get("adblock_enabled", True))
         perf_layout.addWidget(self.adblock_chk)
 
-        self.yt_adblock_chk = QCheckBox("Enable YouTube Video & Banner Ad-Skipper")
+        self.yt_adblock_chk = QCheckBox("Enable Crash-Safe YouTube Ad Blocker")
         self.yt_adblock_chk.setChecked(self.browser.user_settings.get("youtube_adblock_enabled", True))
         perf_layout.addWidget(self.yt_adblock_chk)
 
@@ -344,7 +623,7 @@ class SettingsDialog(QDialog):
 
         # --- Save / Close Buttons ---
         bottom_row = QHBoxLayout()
-        save_btn = QPushButton("Save Settings")
+        save_btn = QPushButton("Save & Apply")
         save_btn.setStyleSheet("background-color: #2563eb; color: white; font-weight: bold;")
         save_btn.clicked.connect(self.save_and_close)
         cancel_btn = QPushButton("Cancel")
@@ -356,18 +635,18 @@ class SettingsDialog(QDialog):
         self.setStyleSheet("""
             QDialog { background-color: #18181b; color: #f4f4f5; }
             QGroupBox {
-                border: 1px solid #3f3f46; border-radius: 6px;
+                border: 1px solid #3f3f46; border-radius: 8px;
                 margin-top: 10px; padding-top: 14px; font-weight: bold; color: #e4e4e7;
             }
             QGroupBox::title { subcontrol-origin: margin; left: 10px; padding: 0 4px; }
             QLabel, QCheckBox { color: #f4f4f5; font-weight: normal; }
             QLineEdit, QComboBox {
                 background-color: #27272a; color: #f4f4f5;
-                border: 1px solid #3f3f46; border-radius: 4px; padding: 5px;
+                border: 1px solid #3f3f46; border-radius: 6px; padding: 6px;
             }
             QPushButton {
                 background-color: #3f3f46; color: white;
-                padding: 8px 12px; border-radius: 5px; font-weight: normal;
+                padding: 8px 12px; border-radius: 6px; font-weight: normal;
             }
             QPushButton:hover { background-color: #52525b; }
         """)
@@ -400,10 +679,11 @@ class SettingsDialog(QDialog):
         QMessageBox.information(self, "Done", "All history, cookies, and cache have been wiped.")
 
     def save_and_close(self):
-        homepage = self.homepage_input.text().strip() or "https://duckduckgo.com"
-        if not homepage.startswith(("http://", "https://")):
+        homepage = self.homepage_input.text().strip() or NEW_TAB_URL
+        if homepage != NEW_TAB_URL and not homepage.startswith(("http://", "https://")):
             homepage = "https://" + homepage
 
+        self.browser.user_settings["theme"] = self.theme_combo.currentText()
         self.browser.user_settings["homepage"] = homepage
         self.browser.user_settings["search_engine"] = self.search_combo.currentText()
         self.browser.user_settings["adblock_enabled"] = self.adblock_chk.isChecked()
@@ -417,7 +697,7 @@ class SettingsDialog(QDialog):
 
 
 # ---------------------------------------------------------
-# 7. MAIN BROWSER WINDOW (Normal + True Private Mode)
+# 9. MAIN BROWSER WINDOW (Normal + True Private Mode)
 # ---------------------------------------------------------
 class LiteBrowser(QMainWindow):
     def __init__(self, private_mode=False):
@@ -443,12 +723,13 @@ class LiteBrowser(QMainWindow):
             self.profile.setHttpCacheMaximumSize(60 * 1024 * 1024)
             self.history = load_json(HISTORY_FILE, [])
             self.bookmarks = load_json(BOOKMARKS_FILE, [
-                {"title": "DuckDuckGo", "url": "https://duckduckgo.com"},
+                {"title": "New Tab", "url": NEW_TAB_URL},
                 {"title": "YouTube", "url": "https://www.youtube.com"},
+                {"title": "DuckDuckGo", "url": "https://duckduckgo.com"},
                 {"title": "Wikipedia", "url": "https://www.wikipedia.org"}
             ])
 
-        # Standard desktop Chrome User-Agent so YouTube/streaming players don't reject the client
+        # Standard desktop Chrome User-Agent so YouTube/streaming players work reliably
         self.profile.setHttpUserAgent(
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
             "AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -468,7 +749,7 @@ class LiteBrowser(QMainWindow):
         self.profile.downloadRequested.connect(self.handle_download)
         self._sync_cosmetic_scripts()
 
-        self.resize(1300, 820)
+        self.resize(1320, 840)
 
         # Main Tab Widget
         self.tabs = QTabWidget()
@@ -478,17 +759,23 @@ class LiteBrowser(QMainWindow):
         self.tabs.tabCloseRequested.connect(self.close_tab)
         self.tabs.currentChanged.connect(self.current_tab_changed)
 
-        # Central layout (Tabs + Bottom Find Bar)
+        # Central layout (2px Progress Bar + Tabs + Bottom Find Bar)
         central = QWidget()
         main_layout = QVBoxLayout(central)
         main_layout.setContentsMargins(0, 0, 0, 0)
         main_layout.setSpacing(0)
+
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setMaximumHeight(2)
+        self.progress_bar.setTextVisible(False)
+        self.progress_bar.hide()
+        main_layout.addWidget(self.progress_bar)
         main_layout.addWidget(self.tabs)
 
         # Bottom Find-in-Page Bar (hidden until Ctrl+F)
         self.find_bar = QWidget()
         find_layout = QHBoxLayout(self.find_bar)
-        find_layout.setContentsMargins(8, 4, 8, 4)
+        find_layout.setContentsMargins(10, 6, 10, 6)
         self.find_input = QLineEdit()
         self.find_input.setPlaceholderText("Find on page...")
         self.find_input.textChanged.connect(self.find_text)
@@ -510,17 +797,18 @@ class LiteBrowser(QMainWindow):
         navbar.setMovable(False)
         self.addToolBar(navbar)
 
-        self._add_nav_btn(navbar, "◀", "Back (Alt+Left)", lambda: self.current_browser().back())
-        self._add_nav_btn(navbar, "▶", "Forward (Alt+Right)", lambda: self.current_browser().forward())
+        self._add_nav_btn(navbar, "←", "Back (Alt+Left)", lambda: self.current_browser().back())
+        self._add_nav_btn(navbar, "→", "Forward (Alt+Right)", lambda: self.current_browser().forward())
         self._add_nav_btn(navbar, "↻", "Reload (Ctrl+R)", lambda: self.current_browser().reload())
-        self._add_nav_btn(navbar, "🏠", "Home", self.go_home)
+        self._add_nav_btn(navbar, "⌂", "Home", self.go_home)
         self._add_nav_btn(navbar, "+", "New Tab (Ctrl+T)", lambda: self.add_new_tab())
 
-        # URL Bar with Instant History Autocomplete
+        # Pill-Shaped URL Bar with Instant History Autocomplete
         self.url_bar = QLineEdit()
+        self.url_bar.setObjectName("urlBar")
         self.url_bar.setPlaceholderText(
             "Private Search — Nothing is saved..." if self.private_mode
-            else "Search or enter URL..."
+            else "Search or enter website address..."
         )
         self.url_bar.returnPressed.connect(self.navigate_to_url)
         navbar.addWidget(self.url_bar)
@@ -534,30 +822,26 @@ class LiteBrowser(QMainWindow):
             self.url_bar.setCompleter(self.completer)
             self.refresh_autocomplete()
 
-            self._add_nav_btn(navbar, "★", "Bookmark this page", self.add_bookmark)
+            self._add_nav_btn(navbar, "☆", "Bookmark this page", self.add_bookmark)
             self._add_nav_btn(navbar, "🕒", "History (Ctrl+H)", self.open_history)
 
         self._add_nav_btn(navbar, "🕵️", "New Private Window (Ctrl+Shift+N)", self.open_private_window)
         self._add_nav_btn(navbar, "💤", "Sleep Background Tabs (Free RAM)", self.sleep_inactive_tabs)
-        self._add_nav_btn(navbar, "🌓", "Toggle Page Dark Mode", self.toggle_page_dark_mode)
-        self._add_nav_btn(navbar, "⚙️", "Settings & Clear Data", self.open_settings)
+        self._add_nav_btn(navbar, "◐", "Toggle Page Dark Mode", self.toggle_page_dark_mode)
+        self._add_nav_btn(navbar, "⚙", "Settings, Themes & Clear Data", self.open_settings)
 
-        # AdBlock Shield & Live RAM Counter
-        self.shield_label = QLabel(" 🛡️ 0 ")
-        self.shield_label.setToolTip("Ads & Trackers Blocked")
-        self.shield_label.setStyleSheet("color: #4ade80; font-weight: bold; padding: 0 6px;")
-        navbar.addWidget(self.shield_label)
-
-        self.ram_label = QLabel(" RAM: -- ")
-        self.ram_label.setToolTip("Current Browser RAM Usage")
-        self.ram_label.setStyleSheet("color: #93c5fd; font-size: 12px; padding: 0 6px;")
-        navbar.addWidget(self.ram_label)
+        # Unified Status Pill (AdBlock Shield + Live RAM Counter)
+        self.status_pill = QLabel(" 🛡️ 0  |  RAM: -- ")
+        self.status_pill.setObjectName("statusPill")
+        self.status_pill.setToolTip("Ads Blocked | Total Browser RAM Usage")
+        navbar.addWidget(self.status_pill)
 
         # Bookmarks Bar (Normal Mode Only)
         self.bm_bar = None
         if not self.private_mode:
             self.addToolBarBreak()
             self.bm_bar = QToolBar("Bookmarks")
+            self.bm_bar.setObjectName("bookmarksBar")
             self.bm_bar.setMovable(False)
             self.addToolBar(self.bm_bar)
             self.render_bookmarks_bar()
@@ -566,14 +850,15 @@ class LiteBrowser(QMainWindow):
         self._apply_theme()
         self._setup_shortcuts()
 
-        # Periodic RAM monitor & auto-tab sleeper (every 10 seconds)
+        # Periodic RAM monitor & auto-tab sleeper (every 5 seconds)
+        self.current_ram_mb = 0.0
         self.maintenance_timer = QTimer(self)
         self.maintenance_timer.timeout.connect(self.run_background_maintenance)
-        self.maintenance_timer.start(10000)
+        self.maintenance_timer.start(5000)
         self.update_ram_usage()
 
         # Open initial tab using configured homepage
-        self.add_new_tab(QUrl(self.user_settings.get("homepage", "https://duckduckgo.com")), "Home")
+        self.add_new_tab(QUrl(self.user_settings.get("homepage", NEW_TAB_URL)), "New Tab")
 
     def _add_nav_btn(self, bar, text, tooltip, slot):
         act = QAction(text, self)
@@ -581,27 +866,77 @@ class LiteBrowser(QMainWindow):
         act.triggered.connect(slot)
         bar.addAction(act)
 
+    def _get_active_theme(self):
+        name = self.user_settings.get("theme", "Midnight Zinc")
+        return THEMES.get(name, THEMES["Midnight Zinc"])
+
     def _apply_theme(self):
-        accent = "#a855f7" if self.private_mode else "#27272a"
-        border_accent = "#c084fc" if self.private_mode else "#60a5fa"
+        t = self._get_active_theme()
+        toolbar_bg = "#3b1d5e" if self.private_mode else t["toolbar"]
+        accent = "#c084fc" if self.private_mode else t["accent"]
+
         self.setStyleSheet(f"""
-            QMainWindow {{ background-color: #18181b; }}
-            QToolBar {{ background-color: {accent}; border: none; padding: 5px; spacing: 5px; }}
-            QToolButton {{ color: #f4f4f5; font-size: 14px; padding: 4px 8px; border-radius: 4px; }}
-            QToolButton:hover {{ background-color: rgba(255,255,255,0.15); }}
-            QLineEdit {{
-                background-color: #18181b; color: #f4f4f5;
-                border: 1px solid #3f3f46; border-radius: 6px;
-                padding: 6px 10px; font-size: 14px;
+            QMainWindow {{ background-color: {t['bg']}; }}
+            QToolBar {{
+                background-color: {toolbar_bg};
+                border-bottom: 1px solid {t['border']};
+                padding: 6px 8px;
+                spacing: 4px;
             }}
-            QLineEdit:focus {{ border: 1px solid {border_accent}; }}
+            QToolBar#bookmarksBar {{
+                background-color: {t['bg']};
+                border-bottom: 1px solid {t['border']};
+                padding: 3px 10px;
+                spacing: 6px;
+            }}
+            QToolButton {{
+                color: {t['text']};
+                font-size: 15px;
+                padding: 5px 9px;
+                border-radius: 8px;
+            }}
+            QToolButton:hover {{ background-color: rgba(255, 255, 255, 0.10); }}
+            QLineEdit#urlBar {{
+                background-color: {t['input']};
+                color: {t['text']};
+                border: 1px solid {t['border']};
+                border-radius: 17px;
+                padding: 6px 16px;
+                margin: 0 6px;
+                font-size: 14px;
+            }}
+            QLineEdit#urlBar:focus {{ border: 1px solid {accent}; }}
+            QLabel#statusPill {{
+                background-color: {t['input']};
+                color: {t['text']};
+                border: 1px solid {t['border']};
+                border-radius: 14px;
+                padding: 5px 12px;
+                font-size: 12px;
+                font-weight: 600;
+                margin-left: 4px;
+            }}
+            QTabWidget::pane {{ border: none; }}
             QTabBar::tab {{
-                background: #27272a; color: #a1a1aa;
-                padding: 8px 16px; border-top-left-radius: 6px; border-top-right-radius: 6px;
-                margin-right: 2px;
+                background: {t['tab_inactive']};
+                color: {t['muted']};
+                padding: 8px 18px;
+                border-top-left-radius: 10px;
+                border-top-right-radius: 10px;
+                margin-right: 3px;
+                margin-top: 4px;
+                font-size: 13px;
             }}
-            QTabBar::tab:selected {{ background: #18181b; color: #ffffff; }}
-            QLabel {{ color: #f4f4f5; }}
+            QTabBar::tab:selected {{
+                background: {t['tab_active']};
+                color: {t['text']};
+                border-top: 2px solid {accent};
+                font-weight: 600;
+            }}
+            QProgressBar {{ background: transparent; border: none; }}
+            QProgressBar::chunk {{ background-color: {accent}; }}
+            QLabel {{ color: {t['text']}; }}
+            QStatusBar {{ background-color: {t['toolbar']}; color: {t['muted']}; }}
         """)
 
     def _setup_shortcuts(self):
@@ -628,19 +963,33 @@ class LiteBrowser(QMainWindow):
 
     def apply_user_settings(self):
         self._sync_cosmetic_scripts()
+        self._apply_theme()
         if self.bm_bar is not None:
             self.bm_bar.setVisible(self.user_settings.get("show_bookmarks_bar", True))
-        self.statusBar().showMessage("Settings saved.", 2500)
+        self.statusBar().showMessage("Settings & theme applied.", 2500)
+
+    def _load_url_into_browser(self, browser, qurl):
+        url_str = qurl.toString()
+        if url_str in (NEW_TAB_URL, "about:newtab"):
+            html = build_newtab_html(
+                self._get_active_theme(),
+                self.user_settings.get("search_engine", "DuckDuckGo"),
+                self.adblocker.blocked_count,
+                self.private_mode,
+            )
+            browser.setHtml(html, QUrl(NEW_TAB_URL))
+        else:
+            browser.setUrl(qurl)
 
     # --- TAB MANAGEMENT & RAM SAVER ---
     def add_new_tab(self, qurl=None, label="New Tab"):
         if qurl is None:
-            qurl = QUrl(self.user_settings.get("homepage", "https://duckduckgo.com"))
+            qurl = QUrl(self.user_settings.get("homepage", NEW_TAB_URL))
 
         browser = QWebEngineView()
         page = CustomWebPage(self.profile, self)
         browser.setPage(page)
-        browser.setUrl(qurl)
+        self._load_url_into_browser(browser, qurl)
         self.tab_last_active[browser] = time.time()
 
         index = self.tabs.addTab(browser, label)
@@ -648,6 +997,7 @@ class LiteBrowser(QMainWindow):
 
         browser.urlChanged.connect(lambda q, b=browser: self.on_url_changed(q, b))
         browser.titleChanged.connect(lambda title, b=browser: self.on_title_changed(title, b))
+        browser.loadProgress.connect(lambda p, b=browser: self.on_load_progress(p, b))
         browser.loadFinished.connect(lambda ok, b=browser: self.on_load_finished(ok, b))
         return browser
 
@@ -656,7 +1006,7 @@ class LiteBrowser(QMainWindow):
         if widget:
             self.tab_last_active.pop(widget, None)
             url = self.slept_tabs.pop(widget, widget.url().toString())
-            if url and url != "about:blank":
+            if url and url not in ("about:blank", NEW_TAB_URL):
                 self.closed_tabs.append(url)
         if self.tabs.count() > 1:
             self.tabs.removeTab(index)
@@ -678,15 +1028,16 @@ class LiteBrowser(QMainWindow):
         self.tab_last_active[browser] = time.time()
         if browser in self.slept_tabs:
             saved_url = self.slept_tabs.pop(browser)
-            browser.setUrl(QUrl(saved_url))
-        self.url_bar.setText(browser.url().toString())
+            self._load_url_into_browser(browser, QUrl(saved_url))
+        url_str = browser.url().toString()
+        self.url_bar.setText("" if url_str == NEW_TAB_URL else url_str)
         self.url_bar.setCursorPosition(0)
 
     def _sleep_single_tab(self, index):
         tab = self.tabs.widget(index)
         if tab and tab not in self.slept_tabs:
             url = tab.url().toString()
-            if url and url != "about:blank":
+            if url and url not in ("about:blank", NEW_TAB_URL):
                 self.slept_tabs[tab] = url
                 tab.setUrl(QUrl("about:blank"))
                 title = self.tabs.tabText(index)
@@ -720,7 +1071,8 @@ class LiteBrowser(QMainWindow):
 
     # --- NAVIGATION, HISTORY & AUTOCOMPLETE ---
     def go_home(self):
-        self.current_browser().setUrl(QUrl(self.user_settings.get("homepage", "https://duckduckgo.com")))
+        hp = self.user_settings.get("homepage", NEW_TAB_URL)
+        self._load_url_into_browser(self.current_browser(), QUrl(hp))
 
     def navigate_to_url(self):
         text = self.url_bar.text().strip()
@@ -728,6 +1080,10 @@ class LiteBrowser(QMainWindow):
             return
         if " — http" in text:
             text = text.split(" — ", 1)[1].strip()
+
+        if text in (NEW_TAB_URL, "about:newtab"):
+            self._load_url_into_browser(self.current_browser(), QUrl(NEW_TAB_URL))
+            return
 
         if "." in text and " " not in text:
             if not text.startswith(("http://", "https://")):
@@ -743,13 +1099,24 @@ class LiteBrowser(QMainWindow):
         self.url_bar.setText(text)
         self.navigate_to_url()
 
+    def on_load_progress(self, progress, browser):
+        if browser != self.current_browser():
+            return
+        if 0 < progress < 100:
+            self.progress_bar.setValue(progress)
+            self.progress_bar.show()
+        else:
+            self.progress_bar.hide()
+
     def on_url_changed(self, qurl, browser):
         if browser == self.current_browser():
             url_str = qurl.toString()
-            if url_str != "about:blank":
+            if url_str == NEW_TAB_URL:
+                self.url_bar.setText("")
+            elif url_str != "about:blank":
                 self.url_bar.setText(url_str)
                 self.url_bar.setCursorPosition(0)
-        self.shield_label.setText(f" 🛡️ {self.adblocker.blocked_count} ")
+        self._refresh_status_pill()
 
     def on_title_changed(self, title, browser):
         index = self.tabs.indexOf(browser)
@@ -758,7 +1125,8 @@ class LiteBrowser(QMainWindow):
             self.tabs.setTabText(index, short or "New Tab")
 
     def on_load_finished(self, ok, browser):
-        self.shield_label.setText(f" 🛡️ {self.adblocker.blocked_count} ")
+        self.progress_bar.hide()
+        self._refresh_status_pill()
         if self.private_mode or not ok:
             return
         url = browser.url().toString()
@@ -809,7 +1177,9 @@ class LiteBrowser(QMainWindow):
         for bm in self.bookmarks:
             act = QAction(bm["title"][:18], self)
             act.setToolTip(bm["url"])
-            act.triggered.connect(lambda checked=False, u=bm["url"]: self.current_browser().setUrl(QUrl(u)))
+            act.triggered.connect(
+                lambda checked=False, u=bm["url"]: self._load_url_into_browser(self.current_browser(), QUrl(u))
+            )
             self.bm_bar.addAction(act)
 
     def add_bookmark(self):
@@ -863,30 +1233,15 @@ class LiteBrowser(QMainWindow):
         else:
             download.cancel()
 
+    def _refresh_status_pill(self):
+        ram_str = f"{self.current_ram_mb:.0f} MB" if self.current_ram_mb > 0 else "--"
+        self.status_pill.setText(f" 🛡️ {self.adblocker.blocked_count}  |  RAM: {ram_str} ")
+
     def update_ram_usage(self):
-        try:
-            if sys.platform == "win32":
-                class PROCESS_MEMORY_COUNTERS(ctypes.Structure):
-                    _fields_ = [
-                        ("cb", ctypes.c_ulong),
-                        ("PageFaultCount", ctypes.c_ulong),
-                        ("PeakWorkingSetSize", ctypes.c_size_t),
-                        ("WorkingSetSize", ctypes.c_size_t),
-                        ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
-                        ("QuotaPagedPoolUsage", ctypes.c_size_t),
-                        ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
-                        ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
-                        ("PagefileUsage", ctypes.c_size_t),
-                        ("PeakPagefileUsage", ctypes.c_size_t),
-                    ]
-                pmc = PROCESS_MEMORY_COUNTERS()
-                pmc.cb = ctypes.sizeof(pmc)
-                handle = ctypes.windll.kernel32.GetCurrentProcess()
-                if ctypes.windll.psapi.GetProcessMemoryInfo(handle, ctypes.byref(pmc), pmc.cb):
-                    mb = pmc.WorkingSetSize / (1024 * 1024)
-                    self.ram_label.setText(f" RAM: {mb:.0f} MB ")
-        except Exception:
-            pass
+        mb = get_total_browser_ram_mb()
+        if mb > 0:
+            self.current_ram_mb = mb
+        self._refresh_status_pill()
 
     def closeEvent(self, event):
         if self.private_mode:
